@@ -70,7 +70,11 @@ jobs:
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'No Visual Studio C++ tools found' }
           cmd /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -arch=x64 -host_arch=x64 && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" >> $env:GITHUB_ENV }
+            if ($_ -match '^([^=]+)=(.*)$') {
+              $n = $matches[1]; $v = $matches[2]
+              if ($n -eq 'Path') { $v = (($v -split ';') | Where-Object { $_ -and $_ -notmatch 'Git\\usr\\bin' -and $_ -notmatch 'Git\\mingw' }) -join ';' }
+              "$n=$v" >> $env:GITHUB_ENV
+            }
           }
           rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --component clippy --component rustfmt
           dotnet tool install --global wix --version 4.0.6
@@ -196,16 +200,43 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$((Resolve-Path $env:VCPKG_INSTALLED).Path)\x64-windows\bin;$env:PATH"
-          ninja -C "$env:ENGINE_BUILD" -k 0 `
-            AudioServer CameraServer CdmServer Compositor Hub ImageDecoder MediaServer `
-            RequestServer SystemProbe VideoDecoderServer WebContent WebRTCClient `
-            UI/Qt/ladybird_build_resource_files
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $log = "$env:RUNNER_TEMP/engine-build.log"
+          cmd /c "ninja -C `"$env:ENGINE_BUILD`" -k 0 AudioServer CameraServer CdmServer Compositor Hub ImageDecoder MediaServer RequestServer SystemProbe VideoDecoderServer WebContent WebRTCClient UI/Qt/ladybird_build_resource_files > `"$log`" 2>&1"
+          $code = $LASTEXITCODE
+          if (Test-Path $log) { Get-Content $log -Tail 200 }
+          if ($code) {
+            # Surface the first real errors as annotations: they are readable
+            # through the public API, unlike the job log (sign-in required).
+            $errs = @()
+            if (Test-Path $log) {
+              $errs = @(Select-String -Path $log -Pattern 'FAILED:|fatal error|ninja: error|error C[0-9]+|error LNK[0-9]+|: error:' |
+                Select-Object -First 20)
+            }
+            if (-not $errs -and (Test-Path $log)) {
+              $errs = @(Get-Content $log -Tail 20 | ForEach-Object {
+                [pscustomobject]@{ Line = $_ } })
+            }
+            foreach ($e in $errs) {
+              $msg = ($e.Line -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A')
+              if ($msg.Length -gt 900) { $msg = $msg.Substring(0, 900) }
+              Write-Host "::error::$msg"
+            }
+            exit $code
+          }
           foreach ($p in 'bin/ladybird-hub.exe','share/Lagom') {
             if (-not (Test-Path "$env:ENGINE_BUILD/$p")) { throw "engine output missing: $p" } }
           if (-not (Test-Path "$env:ENGINE_BUILD/vcpkg_installed")) {
             New-Item -ItemType Junction -Path "$env:ENGINE_BUILD/vcpkg_installed" `
               -Target (Resolve-Path $env:VCPKG_INSTALLED).Path | Out-Null }
+
+      - name: Upload engine build log
+        if: ${{ always() && !inputs.deps_only }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: engine-build-log
+          path: ${{ runner.temp }}/engine-build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build Zendia programs (no agent server)
         if: ${{ !inputs.deps_only }}
