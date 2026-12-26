@@ -29,7 +29,7 @@ concurrency:
 jobs:
   windows-x86_64:
     name: Windows x86_64 setup
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 360
     env:
       FORK: z
