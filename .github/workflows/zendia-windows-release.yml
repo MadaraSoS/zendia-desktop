@@ -1,0 +1,284 @@
+# Hardened fork: builds the Windows x86_64 setup in public CI so the
+# installer provably comes from this source. Cold vcpkg+engine builds can
+# exceed the hosted 6h job limit on 4 vCPUs: run once with deps_only=true
+# to warm the vcpkg binary cache, or use a larger Windows runner.
+name: Zendia Windows Release (hardened)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cgx_ref:
+        description: 'cgx-webext ref (pin a full SHA for a release)'
+        required: true
+        default: 'master'
+        type: string
+      deps_only:
+        description: 'Only build/cache vcpkg dependencies, then stop'
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zendia-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x86_64:
+    name: Windows x86_64 setup
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      FORK: z
+      ENGINE_BUILD: z/Build/release-windows
+      VCPKG_INSTALLED: z/Build/win-deps/vcpkg_installed
+      X_VCPKG_ASSET_SOURCES: 'clear;x-azurl,https://vcpkg-assets.ladybird.org/source-assets/,,read'
+      CARGO_INCREMENTAL: '0'
+      VCPKG_DISABLE_METRICS: '1'
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v7.0.1
+        with:
+          path: z
+          fetch-depth: 1
+
+      - name: Check out cgx-webext next to the fork
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: Planckify-Labs/cgx-webext
+          ref: ${{ inputs.cgx_ref || 'master' }}
+          path: cgx-webext
+          fetch-depth: 1
+
+      - name: Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Apply hardening patches (remove AI, manual updates)
+        shell: pwsh
+        run: python z/patches/apply_hardening.py z
+
+      - name: Toolchain (MSVC env, Rust, WiX, portability tools)
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio C++ tools found' }
+          cmd /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -arch=x64 -host_arch=x64 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" >> $env:GITHUB_ENV }
+          }
+          rustup toolchain install 1.98.0-x86_64-pc-windows-msvc --component clippy --component rustfmt
+          dotnet tool install --global wix --version 4.0.6
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+          $shims = "$env:RUNNER_TEMP\shims"; New-Item -ItemType Directory -Force $shims | Out-Null
+          $clang = (Get-Command clang-cl -ErrorAction Stop).Source
+          $llvmObjdump = Join-Path (Split-Path $clang) 'llvm-objdump.exe'
+          if (Test-Path $llvmObjdump) { Copy-Item $llvmObjdump "$shims\objdump.exe" }
+          $shims >> $env:GITHUB_PATH
+          "$env:ProgramFiles\Git\usr\bin" >> $env:GITHUB_PATH
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Format-Table Name, Free, Used
+
+      - name: Verify tools and layout
+        shell: pwsh
+        run: |
+          foreach ($tool in 'clang-cl','cmake','ninja','cargo','rustc','wix','objdump','awk','python') {
+            $cmd = Get-Command $tool -ErrorAction Stop; "$tool -> $($cmd.Source)" }
+          cmake --version; ninja --version; cargo --version; wix --version
+          if (-not (Test-Path 'cgx-webext/crates/webext/Cargo.toml')) { throw 'cgx-webext sibling missing' }
+          if (Select-String -Path "$env:FORK/Zendia/Cargo.toml" -Pattern 'AgentServer' -Quiet) {
+            throw 'hardening failed: AgentServer still in workspace' }
+
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: vcpkg-x64-windows-${{ hashFiles('z/vcpkg.json', 'z/Meta/CMake/vcpkg/overlay-ports/**') }}
+          restore-keys: vcpkg-x64-windows-
+
+      - name: Cache cargo registry
+        if: ${{ !inputs.deps_only }}
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-windows-${{ hashFiles('z/Zendia/Cargo.lock') }}
+          restore-keys: cargo-windows-
+
+      - name: Build vcpkg dependencies (qt stripped)
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite'
+        run: |
+          $baseline = (Get-Content "$env:FORK/vcpkg.json" -Raw | ConvertFrom-Json).'builtin-baseline'
+          git clone --filter=blob:none https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP/vcpkg"
+          git -C "$env:RUNNER_TEMP/vcpkg" checkout $baseline
+          & "$env:RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+          $manifestDir = "$env:FORK/Build/win-deps/manifest"
+          New-Item -ItemType Directory -Force $manifestDir | Out-Null
+          $m = Get-Content "$env:FORK/vcpkg.json" -Raw | ConvertFrom-Json
+          $m.dependencies = @($m.dependencies | Where-Object {
+            ($_ -is [string] -and $_ -notlike 'qt*') -or ($_.PSObject.Properties['name'] -and $_.name -notlike 'qt*') })
+          $m | ConvertTo-Json -Depth 10 | Set-Content "$manifestDir/vcpkg.json"
+          $env:CC = 'clang-cl'; $env:CXX = 'clang-cl'
+          & "$env:RUNNER_TEMP/vcpkg/vcpkg.exe" install `
+            --x-manifest-root="$manifestDir" `
+            --x-install-root="$env:VCPKG_INSTALLED" `
+            --overlay-ports="$env:FORK/Meta/CMake/vcpkg/overlay-ports" `
+            --triplet=x64-windows --host-triplet=x64-windows `
+            --clean-after-build --disable-metrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$env:RUNNER_TEMP/vcpkg" >> $env:GITHUB_ENV
+
+      - name: Stop after dependencies (cache warming)
+        if: ${{ inputs.deps_only }}
+        shell: pwsh
+        run: "Write-Host 'deps_only: vcpkg cache warm; re-run without deps_only.'"
+
+      - name: Configure the engine
+        if: ${{ !inputs.deps_only }}
+        shell: pwsh
+        run: |
+          python "$env:FORK/Zendia/Meta/check_closure_captures.py"
+          $qt = "$env:RUNNER_TEMP/fake-qt6"; New-Item -ItemType Directory -Force $qt | Out-Null
+          Set-Content "$qt/Qt6ConfigVersion.cmake" @'
+          set(PACKAGE_VERSION "6.10.0")
+          set(PACKAGE_VERSION_COMPATIBLE TRUE)
+          set(PACKAGE_VERSION_EXACT TRUE)
+          '@
+          Set-Content "$qt/Qt6Config.cmake" @'
+          set(Qt6_FOUND TRUE)
+          set(Qt6_VERSION "6.10.0")
+          foreach(_comp IN ITEMS Core Gui Widgets Network Svg DBus Positioning)
+            set(Qt6${_comp}_FOUND TRUE)
+            if(NOT TARGET Qt6::${_comp})
+              add_library(Qt6::${_comp} INTERFACE IMPORTED)
+            endif()
+            if(NOT TARGET Qt::${_comp})
+              add_library(Qt::${_comp} ALIAS Qt6::${_comp})
+            endif()
+          endforeach()
+          function(qt_standard_project_setup)
+          endfunction()
+          function(qt_add_executable target_name)
+            add_executable(${target_name} ${ARGN})
+          endfunction()
+          function(qt_generate_deploy_script)
+            cmake_parse_arguments(ARG "" "TARGET;OUTPUT_SCRIPT;CONTENT" "" ${ARGN})
+            set(${ARG_OUTPUT_SCRIPT} "${CMAKE_CURRENT_BINARY_DIR}/noop_deploy.cmake" PARENT_SCOPE)
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/noop_deploy.cmake" "")
+          endfunction()
+          '@
+          $root = (Resolve-Path $env:FORK).Path
+          cmake -S $root -B "$root/Build/release-windows" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_MANIFEST_MODE=OFF `
+            -DVCPKG_INSTALLED_DIR="$root/Build/win-deps/vcpkg_installed" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+            -DVCPKG_APPLOCAL_DEPS=OFF `
+            -DCMAKE_PREFIX_PATH="$root/Build/win-deps/vcpkg_installed/x64-windows" `
+            -DQt6_DIR="$qt" `
+            -DCMAKE_PROJECT_ladybird_INCLUDE="$root/Zendia/Meta/windows-identity.cmake" `
+            -DLADYBIRD_BUILD_QT=OFF -DENABLE_GUI_TARGETS=ON -DCMAKE_SKIP_INSTALL_RULES=ON `
+            -DLADYBIRD_ENABLE_SPARKLE=OFF -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF `
+            -DLADYBIRD_BASELINE_CPU_TARGET=ON -DBUILD_TESTING=OFF -DZENDIA_WIDEVINE=ON
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build the engine
+        if: ${{ !inputs.deps_only }}
+        shell: pwsh
+        run: |
+          $env:PATH = "$((Resolve-Path $env:VCPKG_INSTALLED).Path)\x64-windows\bin;$env:PATH"
+          ninja -C "$env:ENGINE_BUILD" -k 0 `
+            AudioServer CameraServer CdmServer Compositor Hub ImageDecoder MediaServer `
+            RequestServer SystemProbe VideoDecoderServer WebContent WebRTCClient `
+            UI/Qt/ladybird_build_resource_files
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($p in 'bin/ladybird-hub.exe','share/Lagom') {
+            if (-not (Test-Path "$env:ENGINE_BUILD/$p")) { throw "engine output missing: $p" } }
+          if (-not (Test-Path "$env:ENGINE_BUILD/vcpkg_installed")) {
+            New-Item -ItemType Junction -Path "$env:ENGINE_BUILD/vcpkg_installed" `
+              -Target (Resolve-Path $env:VCPKG_INSTALLED).Path | Out-Null }
+
+      - name: Build Zendia programs (no agent server)
+        if: ${{ !inputs.deps_only }}
+        shell: pwsh
+        working-directory: z/Zendia
+        run: |
+          cargo build --release --locked `
+            --bin zendia --bin zendia-download-cli `
+            --bin zendia-download-server --bin zendia-extension-server --bin zendia-input-server `
+            --bin zendia-setup --bin zendia-sync-server --bin zendia-torrent-server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo rustc --release --locked -p zendia-setup-launcher --bin zendia-setup-launcher -- `
+            -C target-feature=+crt-static
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path 'target/release/zendia-agent-server.exe') {
+            throw 'hardening failed: agent server binary was built' }
+
+      - name: Package the setup
+        if: ${{ !inputs.deps_only }}
+        shell: pwsh
+        run: |
+          $ca = "$env:ENGINE_BUILD/share/Lagom/cacert.pem"
+          if (-not (Test-Path $ca)) {
+            Copy-Item "$env:ProgramFiles\Git\mingw64\etc\ssl\certs\ca-bundle.crt" $ca }
+          python "$env:FORK/Zendia/Meta/zendia.py" package windows `
+            --output dist --arch x86_64 `
+            --engine-build-dir "$env:ENGINE_BUILD" `
+            --zendia-bin-dir "$env:FORK/Zendia/target/release" `
+            --build-setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setup = Get-ChildItem 'dist/Zendia-*-windows-x86_64-setup.exe'
+          if ($setup.Count -ne 1) { throw "expected one setup, got $($setup.Count)" }
+          if (-not (Test-Path "$($setup.FullName).sha256")) { throw 'sha256 sidecar missing' }
+          foreach ($dll in 'msvcp140.dll','vcruntime140.dll') {
+            if (-not (Test-Path "dist/Zendia/bin/$dll")) { throw "VC runtime missing: $dll" } }
+          if (Test-Path 'dist/Zendia/bin/zendia-agent-server.exe') {
+            throw 'hardening failed: agent server in package' }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Smoke-test the installer (quiet install)
+        if: ${{ !inputs.deps_only }}
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem 'dist/Zendia-*-windows-x86_64-setup.exe').FullName
+          $dest = "$env:RUNNER_TEMP/zendia-install"
+          $p = Start-Process $setup -ArgumentList '--quiet','--folder',$dest,'--no-desktop-icon' `
+                 -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "setup --quiet exited $($p.ExitCode)" }
+          foreach ($exe in 'bin/zendia.exe','bin/ladybird-hub.exe','bin/zendia-setup.exe') {
+            if (-not (Test-Path "$dest/$exe")) { throw "installed file missing: $exe" } }
+          if (Test-Path "$dest/bin/zendia-agent-server.exe") {
+            throw 'hardening failed: agent server installed' }
+
+      - name: Upload the setup artifact
+        if: ${{ !inputs.deps_only }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: zendia-windows-x86_64-setup
+          path: |
+            dist/Zendia-*-windows-x86_64-setup.exe
+            dist/Zendia-*-windows-x86_64-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release (tags only)
+        if: ${{ !inputs.deps_only && startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python z/Zendia/Meta/zendia.py release-feed --dir dist
+          $assets = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
+          gh release create $env:GITHUB_REF_NAME @assets `
+            --repo $env:GITHUB_REPOSITORY `
+            --title "Zendia hardened $env:GITHUB_REF_NAME" `
+            --notes "Hardened fork build (AI removed, manual updates). See Zendia/HARDENED.md. Unsigned installer; verify SHA-256."
