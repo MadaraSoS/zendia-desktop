@@ -326,13 +326,30 @@ jobs:
         shell: pwsh
         run: |
           $setup = (Get-ChildItem 'dist/Zendia-*-windows-x86_64-setup.exe').FullName
-          $dest = "$env:RUNNER_TEMP/zendia-install"
+          $dest = "$env:RUNNER_TEMP\zendia-install"
+          Write-Host "::notice::setup $setup $((Get-Item $setup).Length) bytes, dest $dest"
           $p = Start-Process $setup -ArgumentList '--quiet','--folder',$dest,'--no-desktop-icon' `
                  -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "setup --quiet exited $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            # Surface the failure as annotations: readable via the public
+            # API, unlike the job log (sign-in required). Hex exit code
+            # distinguishes MSI errors (1603 etc.) from loader failures
+            # (0xC0000135 missing DLL) and setup's own codes (2/3).
+            Write-Host ("::error::setup --quiet exited {0} (0x{0:X8})" -f $p.ExitCode)
+            if (Test-Path $dest) {
+              Get-ChildItem $dest -Recurse -File | Select-Object -First 50 |
+                ForEach-Object { Write-Host "::error::installed file: $($_.FullName) $($_.Length)" }
+            } else { Write-Host "::error::dest folder was not created: $dest" }
+            Get-ChildItem $env:TEMP -Directory -Filter 'ZendiaSetup-*' -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "::error::leftover temp folder: $($_.FullName)" }
+            throw "setup --quiet exited $($p.ExitCode)"
+          }
           foreach ($exe in 'bin/zendia.exe','bin/ladybird-hub.exe','bin/zendia-setup.exe') {
-            if (-not (Test-Path "$dest/$exe")) { throw "installed file missing: $exe" } }
+            if (-not (Test-Path "$dest/$exe")) {
+              Write-Host "::error::installed file missing: $exe"
+              throw "installed file missing: $exe" } }
           if (Test-Path "$dest/bin/zendia-agent-server.exe") {
+            Write-Host '::error::hardening failed: agent server installed'
             throw 'hardening failed: agent server installed' }
 
       - name: Upload the setup artifact
