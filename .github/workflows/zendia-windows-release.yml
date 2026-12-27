@@ -83,15 +83,23 @@ jobs:
           $clang = (Get-Command clang-cl -ErrorAction Stop).Source
           $llvmObjdump = Join-Path (Split-Path $clang) 'llvm-objdump.exe'
           if (Test-Path $llvmObjdump) { Copy-Item $llvmObjdump "$shims\objdump.exe" }
+          # awk only, copied into the shim dir (RUNNER_TEMP is another volume,
+          # so no hardlinks). Never put Git's usr\bin itself on PATH: its
+          # link.exe (coreutils) shadows the MSVC linker that rustc invokes,
+          # which fails every Rust staticlib.
+          $gitUsrBin = "$env:ProgramFiles\Git\usr\bin"
+          Copy-Item "$gitUsrBin\awk.exe" $shims
+          Copy-Item "$gitUsrBin\msys-*.dll" $shims
           $shims >> $env:GITHUB_PATH
-          "$env:ProgramFiles\Git\usr\bin" >> $env:GITHUB_PATH
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Format-Table Name, Free, Used
 
       - name: Verify tools and layout
         shell: pwsh
         run: |
-          foreach ($tool in 'clang-cl','cmake','ninja','cargo','rustc','wix','objdump','awk','python') {
+          foreach ($tool in 'clang-cl','cmake','ninja','cargo','rustc','wix','objdump','awk','python','link') {
             $cmd = Get-Command $tool -ErrorAction Stop; "$tool -> $($cmd.Source)" }
+          if ((Get-Command link).Source -match 'Git\\usr\\bin') {
+            throw 'Git coreutils link.exe shadows the MSVC linker; rustc will fail' }
           cmake --version; ninja --version; cargo --version; wix --version
           if (-not (Test-Path 'cgx-webext/crates/webext/Cargo.toml')) { throw 'cgx-webext sibling missing' }
           if (Select-String -Path "$env:FORK/Zendia/Cargo.toml" -Pattern 'AgentServer' -Quiet) {
@@ -209,7 +217,7 @@ jobs:
             # through the public API, unlike the job log (sign-in required).
             $errs = @()
             if (Test-Path $log) {
-              $errs = @(Select-String -Path $log -Pattern 'FAILED:|fatal error|ninja: error|error C[0-9]+|error LNK[0-9]+|: error:' |
+              $errs = @(Select-String -Path $log -Pattern 'FAILED:|fatal error|ninja: error|error C[0-9]+|error LNK[0-9]+|: error:|^error(\[|:)|could not compile|linker.*not found|panicked' |
                 Select-Object -First 20)
             }
             if (-not $errs -and (Test-Path $log)) {
