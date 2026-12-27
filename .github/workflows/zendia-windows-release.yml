@@ -275,20 +275,51 @@ jobs:
                    Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($src) { Copy-Item $src $ca }
             else { Invoke-WebRequest https://curl.se/ca/cacert.pem -OutFile $ca } }
-          python "$env:FORK/Zendia/Meta/zendia.py" package windows `
-            --output dist --arch x86_64 `
-            --engine-build-dir "$env:ENGINE_BUILD" `
-            --zendia-bin-dir "$env:FORK/Zendia/target/release" `
-            --build-setup
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $setup = Get-ChildItem 'dist/Zendia-*-windows-x86_64-setup.exe'
-          if ($setup.Count -ne 1) { throw "expected one setup, got $($setup.Count)" }
-          if (-not (Test-Path "$($setup.FullName).sha256")) { throw 'sha256 sidecar missing' }
+          $log = "$env:RUNNER_TEMP/package.log"
+          cmd /c "python `"$env:FORK/Zendia/Meta/zendia.py`" package windows --output dist --arch x86_64 --engine-build-dir `"$env:ENGINE_BUILD`" --zendia-bin-dir `"$env:FORK/Zendia/target/release`" --build-setup > `"$log`" 2>&1"
+          $code = $LASTEXITCODE
+          if (Test-Path $log) { Get-Content $log -Tail 200 }
+          if ($code) {
+            # Surface the failure as annotations: readable via the public
+            # API, unlike the job log (sign-in required).
+            $errs = @()
+            if (Test-Path $log) {
+              $errs = @(Select-String -Path $log -Pattern 'Error|error|Traceback|Exception|FileNotFound|RuntimeError|WIX[0-9]+|failed' |
+                Select-Object -Last 20)
+            }
+            if (-not $errs -and (Test-Path $log)) {
+              $errs = @(Get-Content $log -Tail 20 | ForEach-Object {
+                [pscustomobject]@{ Line = $_ } })
+            }
+            foreach ($e in $errs) {
+              $msg = ($e.Line -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A')
+              if ($msg.Length -gt 900) { $msg = $msg.Substring(0, 900) }
+              Write-Host "::error::$msg"
+            }
+            if (Test-Path dist) {
+              Get-ChildItem dist -Recurse -File | Select-Object -First 50 |
+                ForEach-Object { Write-Host "::error::dist file: $($_.FullName) $($_.Length)" }
+            }
+            exit $code
+          }
+          $setup = @(Get-ChildItem 'dist/Zendia-*-windows-x86_64-setup.exe' -ErrorAction SilentlyContinue)
+          if ($setup.Count -ne 1) { Write-Host "::error::expected one setup, got $($setup.Count)"; throw "expected one setup, got $($setup.Count)" }
+          if (-not (Test-Path "$($setup[0].FullName).sha256")) { Write-Host '::error::sha256 sidecar missing'; throw 'sha256 sidecar missing' }
           foreach ($dll in 'msvcp140.dll','vcruntime140.dll') {
-            if (-not (Test-Path "dist/Zendia/bin/$dll")) { throw "VC runtime missing: $dll" } }
+            if (-not (Test-Path "dist/Zendia/bin/$dll")) { Write-Host "::error::VC runtime missing: $dll"; throw "VC runtime missing: $dll" } }
           if (Test-Path 'dist/Zendia/bin/zendia-agent-server.exe') {
+            Write-Host '::error::hardening failed: agent server in package'
             throw 'hardening failed: agent server in package' }
           Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload package log
+        if: ${{ always() && !inputs.deps_only }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: package-log
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Smoke-test the installer (quiet install)
         if: ${{ !inputs.deps_only }}
